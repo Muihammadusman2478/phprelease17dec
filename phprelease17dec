@@ -1,0 +1,494 @@
+#!/bin/bash
+# Debian 12 (bookworm) PHP vulnerability fix.
+# Forked for on-demand from ansible-cg-server
+# roles/updates/files/essential/scripts/bash/php_patch/patching_php_bookworm.sh
+# (that path is deployed by essential.yml on server start as patching_php.sh).
+# This pack deploys/runs as patching_php-deb-12.sh. Edit here, then re-embed.
+# Upgrade allowlisted PHP packages in shared + per-version batches; keep FPM pid/UMask; mask extra FPM on single PHP.
+# Run in background: nohup setsid bash patching_php-deb-12.sh > /dev/null 2>&1 &
+set -o pipefail
+
+LOG_FILE="/var/log/patching_php.log"
+LOCKFILE="/var/run/patching_php.lock"
+FACT_FILE="/etc/ansible/facts.d/server_settings.fact"
+
+PHP_FIX_PACKAGES=(
+    dh-php haveged php-common php-pear pkg-php-tools
+    libphp7.4-embed libphp8.0-embed libphp8.1-embed libphp8.2-embed libphp8.3-embed
+    libphp8.4-embed libphp8.5-embed libphp8.6-embed
+    php7.4 php7.4-bcmath php7.4-bz2
+    php7.4-cgi php7.4-cli php7.4-common php7.4-curl php7.4-dba php7.4-dev
+    php7.4-enchant php7.4-fpm php7.4-gd php7.4-gmp php7.4-igbinary php7.4-imagick
+    php7.4-imap php7.4-interbase php7.4-intl php7.4-json php7.4-mbstring php7.4-memcached
+    php7.4-mongodb php7.4-msgpack php7.4-mysql php7.4-odbc php7.4-opcache php7.4-pgsql
+    php7.4-phpdbg php7.4-readline php7.4-redis php7.4-soap php7.4-sqlite3 php7.4-sybase
+    php7.4-tidy php7.4-xdebug php7.4-xml php7.4-xmlrpc php7.4-xsl php7.4-zip
+    php8.0 php8.0-bcmath php8.0-bz2 php8.0-cgi php8.0-cli php8.0-common
+    php8.0-curl php8.0-dba php8.0-dev php8.0-enchant php8.0-fpm php8.0-gd
+    php8.0-gmp php8.0-igbinary php8.0-imagick php8.0-imap php8.0-interbase php8.0-intl
+    php8.0-mbstring php8.0-memcached php8.0-mongodb php8.0-msgpack php8.0-mysql php8.0-odbc
+    php8.0-opcache php8.0-pgsql php8.0-phpdbg php8.0-readline php8.0-redis php8.0-soap
+    php8.0-sqlite3 php8.0-sybase php8.0-tidy php8.0-xdebug php8.0-xml php8.0-xmlrpc
+    php8.0-xsl php8.0-zip
+    php8.1 php8.1-bcmath php8.1-bz2 php8.1-cgi
+    php8.1-cli php8.1-common php8.1-curl php8.1-dba php8.1-dev php8.1-enchant
+    php8.1-fpm php8.1-gd php8.1-gmp php8.1-igbinary php8.1-imagick php8.1-imap
+    php8.1-interbase php8.1-intl php8.1-mbstring php8.1-memcached php8.1-mongodb php8.1-msgpack
+    php8.1-mysql php8.1-odbc php8.1-opcache php8.1-pgsql php8.1-phpdbg php8.1-readline
+    php8.1-redis php8.1-soap php8.1-sqlite3 php8.1-sybase php8.1-tidy php8.1-xdebug
+    php8.1-xml php8.1-xmlrpc php8.1-xsl php8.1-zip
+    php8.2 php8.2-bcmath
+    php8.2-bz2 php8.2-cgi php8.2-cli php8.2-common php8.2-curl php8.2-dba
+    php8.2-dev php8.2-enchant php8.2-fpm php8.2-gd php8.2-gmp php8.2-igbinary
+    php8.2-imagick php8.2-imap php8.2-interbase php8.2-intl php8.2-mbstring php8.2-memcached
+    php8.2-mongodb php8.2-msgpack php8.2-mysql php8.2-odbc php8.2-opcache php8.2-pgsql
+    php8.2-phpdbg php8.2-readline php8.2-redis php8.2-soap php8.2-sqlite3 php8.2-sybase
+    php8.2-tidy php8.2-xdebug php8.2-xml php8.2-xmlrpc php8.2-xsl php8.2-zip
+    php8.3 php8.3-bcmath php8.3-bz2 php8.3-cgi php8.3-cli php8.3-common
+    php8.3-curl php8.3-dba php8.3-dev php8.3-enchant php8.3-fpm php8.3-gd
+    php8.3-gmp php8.3-igbinary php8.3-imagick php8.3-imap php8.3-interbase php8.3-intl
+    php8.3-mbstring php8.3-memcached php8.3-mongodb php8.3-msgpack php8.3-mysql php8.3-odbc
+    php8.3-opcache php8.3-pgsql php8.3-phpdbg php8.3-readline php8.3-redis php8.3-soap
+    php8.3-sqlite3 php8.3-sybase php8.3-tidy php8.3-xdebug php8.3-xml php8.3-xmlrpc
+    php8.3-xsl php8.3-zip
+    php8.4 php8.4-bcmath php8.4-bz2 php8.4-cgi
+    php8.4-cli php8.4-common php8.4-curl php8.4-dba php8.4-dev php8.4-enchant
+    php8.4-fpm php8.4-gd php8.4-gmp php8.4-igbinary php8.4-imagick php8.4-imap
+    php8.4-interbase php8.4-intl php8.4-mbstring php8.4-memcached php8.4-mongodb php8.4-msgpack
+    php8.4-mysql php8.4-odbc php8.4-opcache php8.4-pgsql php8.4-phpdbg php8.4-readline
+    php8.4-redis php8.4-soap php8.4-sqlite3 php8.4-sybase php8.4-tidy php8.4-xdebug
+    php8.4-xml php8.4-xmlrpc php8.4-xsl php8.4-zip
+    php8.5 php8.5-bcmath php8.5-bz2 php8.5-cgi php8.5-cli php8.5-common
+    php8.5-curl php8.5-dba php8.5-dev php8.5-enchant php8.5-fpm php8.5-gd
+    php8.5-gmp php8.5-igbinary php8.5-imagick php8.5-imap php8.5-interbase php8.5-intl
+    php8.5-mbstring php8.5-memcached php8.5-mongodb php8.5-msgpack php8.5-mysql php8.5-odbc
+    php8.5-opcache php8.5-pgsql php8.5-phpdbg php8.5-readline php8.5-redis php8.5-soap
+    php8.5-sqlite3 php8.5-sybase php8.5-tidy php8.5-xdebug php8.5-xml php8.5-xmlrpc
+    php8.5-xsl php8.5-zip
+    php8.6 php8.6-bcmath php8.6-bz2 php8.6-cgi php8.6-cli php8.6-common
+    php8.6-curl php8.6-dba php8.6-dev php8.6-enchant php8.6-fpm php8.6-gd
+    php8.6-gmp php8.6-igbinary php8.6-imagick php8.6-imap php8.6-interbase php8.6-intl
+    php8.6-mbstring php8.6-memcached php8.6-mongodb php8.6-msgpack php8.6-mysql php8.6-odbc
+    php8.6-opcache php8.6-pgsql php8.6-phpdbg php8.6-readline php8.6-redis php8.6-soap
+    php8.6-sqlite3 php8.6-sybase php8.6-tidy php8.6-xdebug php8.6-xml php8.6-xmlrpc
+    php8.6-xsl php8.6-zip
+)
+
+# Ignore HUP before starting the logger so it survives SSH disconnect too.
+trap '' HUP
+
+# Timestamp every line (ours + apt/dpkg output) into the log file.
+exec > >(while IFS= read -r line || [ -n "$line" ]; do printf '%(%Y-%m-%d %H:%M:%S)T %s\n' -1 "$line"; done >> "$LOG_FILE") 2>&1
+
+log_info()  { echo "[INFO] $1"; }
+log_warn()  { echo "[WARN] $1"; }
+log_error() { echo "[ERROR] $1"; }
+die()       { log_error "$1"; log_info "===== patching_php-deb-12.sh finished rc=1 ====="; exit 1; }
+
+# Read key from a [section] of server_settings.fact.
+fact_get() {
+    awk -v s="[$1]" -v k="$2" '
+        $0 == s { f = 1; next }
+        /^\[/   { f = 0 }
+        f && index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }
+    ' "$FACT_FILE" 2>/dev/null | tr -d '[:space:]'
+}
+
+get_fpm_pid() {
+    sed -nE 's/^[[:space:]]*pid[[:space:]]*=[[:space:]]*([^[:space:];#]+).*/\1/p' \
+        "/etc/php/$1/fpm/php-fpm.conf" 2>/dev/null | tail -n 1
+}
+
+# Low priority so customer PHP/nginx keep the CPUs and disk.
+run_apt() {
+    nice -n 19 ionice -c3 apt-get "$@"
+}
+
+# man-db triggers (mandb) spike CPU on 1GB hosts during multi-package PHP upgrades.
+# Toggle debconf + /var/lib/man-db/auto-update for the upgrade window only; man pages still work.
+MANDB_CHANGED=0
+MANDB_PREV_DEBCONF=
+MANDB_PREV_FLAG=
+
+man_db_auto_update_disable() {
+    MANDB_PREV_DEBCONF=$(debconf-show man-db 2>/dev/null | sed -n 's/^[* ]*man-db\/auto-update:[[:space:]]*//p' | tr -d '[:space:]')
+    [ -n "$MANDB_PREV_DEBCONF" ] || MANDB_PREV_DEBCONF=true
+    if [ -e /var/lib/man-db/auto-update ]; then
+        MANDB_PREV_FLAG=true
+    else
+        MANDB_PREV_FLAG=false
+    fi
+    echo 'man-db man-db/auto-update boolean false' | debconf-set-selections
+    rm -f /var/lib/man-db/auto-update
+    MANDB_CHANGED=1
+    log_info "Disabled man-db auto-update for upgrades (was debconf=${MANDB_PREV_DEBCONF}, flag=${MANDB_PREV_FLAG})"
+}
+
+man_db_auto_update_restore() {
+    [ "$MANDB_CHANGED" = 1 ] || return 0
+    MANDB_CHANGED=0
+    echo "man-db man-db/auto-update boolean ${MANDB_PREV_DEBCONF:-true}" | debconf-set-selections
+    if [ "${MANDB_PREV_FLAG}" = true ]; then
+        mkdir -p /var/lib/man-db
+        touch /var/lib/man-db/auto-update
+    else
+        rm -f /var/lib/man-db/auto-update
+    fi
+    log_info "Restored man-db auto-update (debconf=${MANDB_PREV_DEBCONF:-true}, flag=${MANDB_PREV_FLAG:-})"
+}
+
+# Unique PHP X.Y versions present in the package list (version order: 7.4 then 8.0..8.6).
+php_versions_from_packages() {
+    # shellcheck disable=SC2086
+    printf '%s\n' $1 | sed -nE 's/^php([0-9]+\.[0-9]+)(-.*)?$/\1/p; s/^libphp([0-9]+\.[0-9]+).*/\1/p' \
+        | sort -Vu
+}
+
+# Match names for one PHP X.Y (php8.3, php8.3-*, libphp8.3*).
+packages_for_version() {
+    local ver="$1"
+    shift
+    local pkg
+    for pkg in "$@"; do
+        if [[ "$pkg" == "php${ver}" || "$pkg" == "php${ver}-"* || "$pkg" == "libphp${ver}"* ]]; then
+            printf '%s\n' "$pkg"
+        fi
+    done
+}
+
+shared_php_packages() {
+    local pkg
+    # shellcheck disable=SC2086
+    for pkg in $1; do
+        case "$pkg" in
+            php[0-9].*|libphp[0-9].*) ;;
+            *) printf '%s\n' "$pkg" ;;
+        esac
+    done
+}
+
+# Prefer apt list --upgradable ∩ batch (avoids apt-cache policy × N).
+filter_upgradable() {
+    local -A want=()
+    local pkg name
+    local found=()
+    local policy
+    local -a installed_pkgs=()
+
+    for pkg in "$@"; do
+        [ -n "$pkg" ] || continue
+        name=${pkg%%:*}
+        want["$name"]=1
+        installed_pkgs+=("$name")
+    done
+    [ "${#want[@]}" -gt 0 ] || return 0
+
+    while IFS= read -r line; do
+        [[ "$line" == */* ]] || continue
+        name=${line%%/*}
+        name=${name%%:*}
+        [ -n "${want[$name]+x}" ] || continue
+        found+=("$name")
+    done < <(LC_ALL=C apt list --upgradable 2>/dev/null)
+
+    # Small batches only: policy when apt list found nothing but Installed != Candidate.
+    if [ "${#found[@]}" -eq 0 ] && [ "${#installed_pkgs[@]}" -gt 0 ] && [ "${#installed_pkgs[@]}" -le 80 ]; then
+        policy=$(LC_ALL=C apt-cache policy "${installed_pkgs[@]}" 2>/dev/null) || true
+        if [ -n "$policy" ]; then
+            while IFS= read -r name; do
+                [ -n "$name" ] || continue
+                found+=("$name")
+            done < <(awk '
+                /^[^ ]/      { p = $1; sub(/:$/, "", p); sub(/:.*$/, "", p) }
+                /Installed:/ { i = $2 }
+                /Candidate:/ { if (i != "(none)" && $2 != "(none)" && $2 != i) print p }
+            ' <<< "$policy")
+        fi
+    fi
+
+    (IFS=' '; printf '%s' "${found[*]}")
+}
+
+upgrade_package_batch() {
+    local label="$1"
+    shift
+    local pkgs=("$@")
+    local upgradable
+
+    if [ "${#pkgs[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    upgradable=$(filter_upgradable "${pkgs[@]}")
+    # Drop any accidental non-package tokens if logging ever leaks into the capture.
+    upgradable=$(printf '%s\n' $upgradable | grep -E '^[a-z0-9][a-z0-9.+_-]*$' | tr '\n' ' ')
+    upgradable=${upgradable%% }
+    if [ -z "$upgradable" ]; then
+        log_info "Skip ${label}: nothing upgradable (${#pkgs[@]} installed in batch)"
+        return 0
+    fi
+
+    log_info "Upgrading ${label}: ${upgradable}"
+    # Wait out another apt/dpkg (essential nginx, unattended-upgrades) before this batch.
+    for _ in $(seq 1 90); do
+        fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1 || break
+        sleep 2
+    done
+    if fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
+        log_error "${label}: dpkg frontend lock still held after wait"
+        return 1
+    fi
+    # shellcheck disable=SC2086
+    run_apt install -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        -o APT::Install-Recommends=false \
+        -o APT::Install-Suggests=false \
+        $upgradable
+    return $?
+}
+
+log_info "===== patching_php-deb-12.sh started ====="
+
+[ "$(id -u)" -eq 0 ] || die "Must run as root"
+
+. /etc/os-release 2>/dev/null || true
+if [ "${VERSION_CODENAME:-}" != "bookworm" ] && [ "${VERSION_ID:-}" != "12" ]; then
+    die "This script is for Debian 12 (bookworm) only (got VERSION_CODENAME=${VERSION_CODENAME:-} VERSION_ID=${VERSION_ID:-})"
+fi
+
+exec 9>"$LOCKFILE"
+flock -n 9 || die "Another patching_php-deb-12.sh is already running"
+
+# Missing or empty server_type means a PHP server.
+SERVER_TYPE=$(fact_get basic server_type | tr '[:upper:]' '[:lower:]')
+case "$SERVER_TYPE" in
+    ''|php) ;;
+    *)      log_info "server_type='${SERVER_TYPE}' -> not PHP, nothing to do"
+            log_info "===== patching_php-deb-12.sh finished rc=0 ====="
+            exit 0 ;;
+esac
+
+case "$(fact_get php multi_app_php | tr '[:upper:]' '[:lower:]')" in
+    yes|true|1|on) MULTI_PHP=true ;;
+    *)             MULTI_PHP=false ;;
+esac
+
+# Fail fast if apt/dpkg is busy or broken.
+# One name per pgrep call: pgrep warns on -x patterns longer than 15 characters.
+for proc in dpkg apt-get apt aptitude unattended-upgr; do
+    if pgrep -x "$proc" >/dev/null; then
+        ps -eo pid,etime,cmd | grep -E 'apt|dpkg|unattended' | grep -v grep | head -5
+        die "Another package manager process is running: ${proc}"
+    fi
+done
+for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock; do
+    if fuser "$lock" >/dev/null 2>&1; then
+        fuser -v "$lock" 2>&1
+        die "Lock held by another process: $lock"
+    fi
+done
+if dpkg --audit 2>&1 | grep -q .; then
+    dpkg --audit 2>&1 | head -10
+    die "dpkg is in an interrupted state - run: dpkg --configure -a"
+fi
+
+# Record running PHP-FPM versions and their pid path.
+declare -A FPM_PID=()
+while read -r unit; do
+    ver=$(echo "$unit" | sed -nE 's/^php([0-9]+\.[0-9]+)-fpm\.service$/\1/p')
+    [ -n "$ver" ] || continue
+    FPM_PID[$ver]=$(get_fpm_pid "$ver")
+done < <(systemctl list-units --type=service --state=running --no-legend --plain 'php*-fpm.service' | awk '{print $1}')
+
+export DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFOLD=1
+
+# Redis rotated packages.redis.io signing key (Dec 2026): old /gpg is 403 /
+# compromised. Refresh before apt-get update so PHP patching does not fail.
+# Write via temp files + size check: gpg --dearmor -o on a pipe can leave a
+# 0-byte keyring (apt then reports NO_PUBKEY 1DAFBC586C45B649).
+refresh_redis_apt_key() {
+    local keyring=/usr/share/keyrings/redis-archive-keyring.gpg
+    local tmp_asc tmp_gpg
+    if [ ! -f /etc/apt/sources.list.d/redis.list ] && [ ! -f /etc/apt/trusted.gpg.d/redis.gpg ] && [ ! -f "$keyring" ]; then
+        log_info "Redis apt source not present; skipping Redis key refresh"
+        return 0
+    fi
+    tmp_asc=$(mktemp)
+    tmp_gpg=$(mktemp)
+    rm -f /etc/apt/trusted.gpg.d/redis.gpg
+    if ! curl -fsSL https://packages.redis.io/keys/deb -o "$tmp_asc" || [ ! -s "$tmp_asc" ]; then
+        rm -f "$tmp_asc" "$tmp_gpg"
+        log_error "Failed to download Redis apt signing key (empty or curl error)"
+        return 1
+    fi
+    if ! gpg --dearmor < "$tmp_asc" > "$tmp_gpg" || [ ! -s "$tmp_gpg" ]; then
+        rm -f "$tmp_asc" "$tmp_gpg"
+        log_error "gpg --dearmor failed or produced empty Redis keyring (would cause NO_PUBKEY)"
+        return 1
+    fi
+    install -m 644 "$tmp_gpg" "$keyring"
+    rm -f "$tmp_asc" "$tmp_gpg"
+    echo "deb [signed-by=${keyring}] https://packages.redis.io/deb bookworm main" \
+        > /etc/apt/sources.list.d/redis.list
+    log_info "Refreshed Redis packages.redis.io signing key ($(wc -c < "$keyring") bytes)"
+}
+
+refresh_redis_apt_key || die "Redis apt signing key refresh failed"
+
+run_apt update || die "apt-get update failed"
+
+# Allowlist ∩ installed only (never pull a new PHP stack), then batch by version.
+INSTALLED_ALLOWLIST=()
+for pkg in "${PHP_FIX_PACKAGES[@]}"; do
+    if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+        INSTALLED_ALLOWLIST+=("$pkg")
+    fi
+done
+if [ "${#INSTALLED_ALLOWLIST[@]}" -eq 0 ]; then
+    die "No installed allowlisted php packages found to upgrade"
+fi
+PHP_PACKAGES="${INSTALLED_ALLOWLIST[*]}"
+INSTALL_RC=0
+SHARED_PKGS=()
+while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    SHARED_PKGS+=("$pkg")
+done < <(shared_php_packages "$PHP_PACKAGES")
+
+# Avoid mandb CPU spikes during multi-package PHP upgrades; always restore after.
+trap 'man_db_auto_update_restore' EXIT
+man_db_auto_update_disable
+
+# ≤1GiB RAM: longer pause between batches so swap/iowait can settle (960Mi "1GB" plans included).
+MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+BATCH_SLEEP=2
+if [ "${MEM_TOTAL_KB:-0}" -le 1048576 ]; then
+    BATCH_SLEEP=20
+fi
+log_info "Inter-batch sleep=${BATCH_SLEEP}s (MemTotal=${MEM_TOTAL_KB} kB)"
+
+if [ "${#SHARED_PKGS[@]}" -gt 0 ]; then
+    if ! upgrade_package_batch "shared php packages" "${SHARED_PKGS[@]}"; then
+        INSTALL_RC=1
+        log_error "Shared php package upgrade failed (rc=1), continuing with per-version batches"
+    fi
+    # Pause so customer traffic can reclaim CPU/RAM between apt bursts.
+    sleep "$BATCH_SLEEP"
+fi
+
+while IFS= read -r ver; do
+    [ -n "$ver" ] || continue
+    VER_PKGS=()
+    # shellcheck disable=SC2086
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        VER_PKGS+=("$pkg")
+    done < <(packages_for_version "$ver" $PHP_PACKAGES)
+    if [ "${#VER_PKGS[@]}" -eq 0 ]; then
+        sleep "$BATCH_SLEEP"
+        continue
+    fi
+    if ! upgrade_package_batch "php${ver}" "${VER_PKGS[@]}"; then
+        INSTALL_RC=1
+        log_error "php${ver} upgrade failed (rc=1), continuing with remaining versions"
+    fi
+    sleep "$BATCH_SLEEP"
+done < <(php_versions_from_packages "$PHP_PACKAGES")
+
+man_db_auto_update_restore
+trap - EXIT
+
+if [ "$INSTALL_RC" -ne 0 ]; then
+    log_error "One or more PHP upgrade batches failed, still running PHP-FPM recovery steps"
+fi
+
+declare -A RESTART=()
+
+# Restore pid line in php-fpm.conf for previously running versions.
+for ver in "${!FPM_PID[@]}"; do
+    pid="${FPM_PID[$ver]}"
+    conf="/etc/php/${ver}/fpm/php-fpm.conf"
+    [ -n "$pid" ] && [ -f "$conf" ] || continue
+    [ "$(get_fpm_pid "$ver")" = "$pid" ] && continue
+    if grep -qE '^[[:space:]]*pid[[:space:]]*=' "$conf"; then
+        sed -i -E "s|^[[:space:]]*pid[[:space:]]*=.*|pid = ${pid}|" "$conf"
+    else
+        sed -i "/^\[global\]/a pid = ${pid}" "$conf"
+    fi
+    log_info "Restored pid = ${pid} in ${conf}"
+    RESTART[$ver]=1
+done
+
+UNIT_CHANGED=false
+for unit_path in /lib/systemd/system/php*-fpm.service; do
+    [ -f "$unit_path" ] || continue
+    unit=$(basename "$unit_path")
+    ver=$(echo "$unit" | sed -nE 's/^php([0-9]+\.[0-9]+)-fpm\.service$/\1/p')
+    [ -n "$ver" ] || continue
+
+    # Single PHP: stop and mask versions that were not running before install.
+    if [ "$MULTI_PHP" = false ] && [ "${#FPM_PID[@]}" -gt 0 ] && [ -z "${FPM_PID[$ver]+x}" ]; then
+        systemctl stop "$unit" 2>/dev/null
+        if systemctl mask "$unit" >/dev/null 2>&1; then
+            log_info "Stopped and masked ${unit}"
+        else
+            log_error "Failed to mask ${unit}"
+        fi
+    fi
+
+    # Package upgrade replaces the unit file and drops the Cloudways UMask line.
+    if ! grep -q '^UMask=0002$' "$unit_path"; then
+        if grep -q '^UMask=' "$unit_path"; then
+            sed -i 's/^UMask=.*/UMask=0002/' "$unit_path"
+        else
+            sed -i '/^\[Service\]/a UMask=0002' "$unit_path"
+        fi
+        log_info "Set UMask=0002 in ${unit_path}"
+        UNIT_CHANGED=true
+        if [ -n "${FPM_PID[$ver]+x}" ]; then
+            RESTART[$ver]=1
+        fi
+    fi
+done
+
+if [ "$MULTI_PHP" = false ] && [ "${#FPM_PID[@]}" -eq 0 ]; then
+    log_warn "No PHP-FPM was running before install, skipped stop/mask"
+fi
+
+if [ "$UNIT_CHANGED" = true ]; then
+    systemctl daemon-reload
+fi
+
+for ver in "${!RESTART[@]}"; do
+    if systemctl restart "php${ver}-fpm"; then
+        log_info "Restarted php${ver}-fpm"
+    else
+        log_error "Restart failed: php${ver}-fpm"
+    fi
+done
+
+# Verify previously running versions are up and pid file matches systemd MainPID.
+FINAL_RC=$INSTALL_RC
+for ver in "${!FPM_PID[@]}"; do
+    unit="php${ver}-fpm"
+    systemctl start "$unit" 2>/dev/null
+    if ! systemctl is-active --quiet "$unit"; then
+        log_error "${unit} is not running"
+        FINAL_RC=1
+        continue
+    fi
+
+    pid="${FPM_PID[$ver]}"
+    [ -n "$pid" ] || { log_warn "${unit}: no pid line in php-fpm.conf, skipped pid check"; continue; }
+    for _ in $(seq 1 30); do [ -s "$pid" ] && break; sleep 1; done
+
+    file_pid=$(tr -d '[:space:]' < "$pid" 2>/dev/null)
+    main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null)
+    if [ -z "$file_pid" ] || [ "$file_pid" != "$main_pid" ]; then
+        log_error "${unit}: pid file ${pid} has '${file_pid}', systemd MainPID is '${main_pid}'"
+        FINAL_RC=1
+    fi
+done
+log_info "===== patching_php-deb-12.sh finished rc=${FINAL_RC} ====="
+exit "$FINAL_RC"
